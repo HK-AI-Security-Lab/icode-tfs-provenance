@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.icode-plugin.zip
+dist/
+build/
+.DS_Store

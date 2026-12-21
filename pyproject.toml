@@ -1,0 +1,16 @@
+[project]
+name = "icode-tfs-provenance"
+version = "0.2.0"
+description = "Non-invasive Token Flow Steering (TFS-MLS) provenance layering Plugin Bundle for iCode"
+requires-python = ">=3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 120

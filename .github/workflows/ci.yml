@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "icode.plugin.yaml"
+      - "provenance/**"
+      - "agents/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "LICENSE"
+  pull_request:
+    paths:
+      - "icode.plugin.yaml"
+      - "provenance/**"
+      - "agents/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "LICENSE"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tfs-provenance-plugin
+
+      - uses: actions/checkout@v4
+        with:
+          repository: openJiuwen-ai/iCode
+          ref: 03f6e411fcf38feb717f436b73a47abad077c04c
+          path: icode-host
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install iCode host environment
+        working-directory: icode-host
+        run: uv sync --dev
+
+      - name: Validate & inspect clean plugin bundle
+        run: |
+          PYTHONPATH="$PWD/icode-host/src" icode-host/.venv/bin/python -m chrys.app.cli.app plugin validate ./tfs-provenance-plugin
+          PYTHONPATH="$PWD/icode-host/src" icode-host/.venv/bin/python -m chrys.app.cli.app plugin pack ./tfs-provenance-plugin --out /tmp/tfs-provenance.icode-plugin.zip
+          PYTHONPATH="$PWD/icode-host/src" icode-host/.venv/bin/python -m chrys.app.cli.app plugin inspect /tmp/tfs-provenance.icode-plugin.zip --json
+
+      - name: Lint, format, and 3-platform typecheck
+        run: |
+          cd tfs-provenance-plugin
+          ../icode-host/.venv/bin/ruff check --no-cache --no-fix .
+          ../icode-host/.venv/bin/ruff format --no-cache --check .
+          for plat in linux darwin win32; do
+            PYTHONPATH="../icode-host/src:../icode-host" ../icode-host/.venv/bin/ty check --error-on-warning --python ../icode-host/.venv/bin/python --python-platform "$plat" provenance tests
+          done
+
+      - name: Run standalone pytest suite
+        env:
+          ICODE_REPO_PATH: ${{ github.workspace }}/icode-host
+          PYTHONPATH: ${{ github.workspace }}/icode-host/src:${{ github.workspace }}/icode-host
+        run: |
+          icode-host/.venv/bin/python -m pytest -p no:cacheprovider -v tfs-provenance-plugin/tests/
