@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: openJiuwen-ai/iCode
-          ref: 03f6e411fcf38feb717f436b73a47abad077c04c
+          ref: a78c1af56edd5c1c6cd9ddc74ae4d28671a55059
           path: icode-host
 
       - uses: astral-sh/setup-uv@v5

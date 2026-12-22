@@ -1,8 +1,8 @@
 plugin_api: 1
 id: hk-ai-security-lab/tfs-provenance
-version: 0.2.0
+version: 0.3.0
 name: TFS-MLS Provenance Guard
-description: Non-invasive Token Flow Steering (TFS-MLS) input-source provenance layering extension and agent profile for iCode (>= 0.41.0).
+description: Non-invasive Token Flow Steering (TFS-MLS) input-source provenance layering extension and agent profile for iCode (>= 0.41.0 + PR #623).
 requires_features:
   - agent
   - extension

@@ -71,7 +71,7 @@ def test_plugin_bundle_cli_validate_pack_and_inspect(tmp_path: Path) -> None:
 
     val = _run_cli("validate", str(BUNDLE_ROOT), cwd=BUNDLE_ROOT, home=home)
     assert val.returncode == 0, val.stderr + val.stdout
-    assert f"VALID {PLUGIN_ID}@0.2.0" in val.stdout
+    assert f"VALID {PLUGIN_ID}@0.3.0" in val.stdout
 
     pack = _run_cli("pack", str(BUNDLE_ROOT), "--out", str(out_zip), cwd=BUNDLE_ROOT, home=home)
     assert pack.returncode == 0, pack.stderr + pack.stdout

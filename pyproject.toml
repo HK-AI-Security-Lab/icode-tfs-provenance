@@ -1,6 +1,6 @@
 [project]
 name = "icode-tfs-provenance"
-version = "0.2.0"
+version = "0.3.0"
 description = "Non-invasive Token Flow Steering (TFS-MLS) provenance layering Plugin Bundle for iCode"
 requires-python = ">=3.14"
 license = "Apache-2.0"

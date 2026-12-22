@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib.util
 import sys
 from pathlib import Path
@@ -10,8 +11,12 @@ from typing import Any
 
 import pytest
 from chrys.extensions import (
+    Catalog,
     ContextState,
+    ContextView,
     HistoryChange,
+    HistorySummary,
+    HookNotice,
     ModelRequest,
     ObservedCall,
     ObservedResult,
@@ -38,15 +43,25 @@ from chrys.foundation.tool_kinds import (
     set_tool_kind,
 )
 from chrys.kernel import Message, tool
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.service.approval.formal import _part_row
+from chrys.service.context.compaction.last_words import LastWordsGenerator
+from chrys.service.llm.anthropic_messages.client import _context_item as anthropic_context_item
 from chrys.service.llm.anthropic_messages.history import encode_history as encode_anthropic_history
-from chrys.service.llm.chat_completions.client import ChatCompletionsVariant
+from chrys.service.llm.anthropic_messages.request import build_request as build_anthropic_request
+from chrys.service.llm.chat_completions.client import OPENAI, ChatCompletionsVariant
+from chrys.service.llm.chat_completions.client import _context_item as chat_context_item
 from chrys.service.llm.chat_completions.history import encode_messages as encode_cc_messages
+from chrys.service.llm.chat_completions.request import build_request as build_chat_request
+from chrys.service.llm.context_projection import finalize_context
 from chrys.service.llm.mock import MockResponse
-from chrys.service.llm.openai_responses.client import OPENAI_RESPONSES
+from chrys.service.llm.openai_responses.client import DEEPSEEK_RESPONSES, OPENAI_RESPONSES
+from chrys.service.llm.openai_responses.client import _context_item as responses_context_item
 from chrys.service.llm.openai_responses.replay import encode_input as encode_responses_input
+from chrys.service.llm.openai_responses.request import build_request as build_responses_request
 from chrys.service.profiles.agents.schema import CompactionConfig
-from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
+from chrys.service.profiles.models.schema import API_STYLE_RESPONSES, ModelProfile
+from tests.service.context.compaction._last_words_helpers import long_structured_note
 from tests.support.event_capture import capture_events
 from tests.support.extensions import install_file_extension
 from tests.support.mock_provider_turns import mock_provider_profile, run_mock_provider_turn
@@ -490,10 +505,10 @@ async def test_clean_local_turn_and_three_turn_restore_zero_overhead_and_prefix_
         assert _wire_all_three(o_msgs) == _wire_all_three(e_msgs)
 
 
-async def test_mid_turn_user_inject_stays_verified_in_live_turn_and_conservative_on_unknown_replay(
+async def test_mid_turn_user_inject_preserves_verified_identity_across_replay_and_restore(
     make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Turn 1 UserInject preserves baseline authority; unlabelled replay on 0.41.0 is treated conservatively."""
+    """PR #623: mid-turn UserInject stays human_user live, on replay, and after SessionRestore (zero false notices)."""
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -505,13 +520,15 @@ async def test_mid_turn_user_inject_stays_verified_in_live_turn_and_conservative
 
     set_tool_kind(pause_local, KIND_FILESYSTEM_READ)
     install_file_extension(monkeypatch, "tfs_provenance", EXT_SOURCE)
+    read_local = _make_local_tool()
     ctx = await make_pipeline_ctx(
         [
             MockResponse(tool_calls=[("pause_local", "p1", {})]),
             MockResponse(text="turn1-steered"),
             MockResponse(text="turn2-done"),
+            MockResponse(text="turn3-restored"),
         ],
-        tools=[pause_local, _make_local_tool()],
+        tools=[pause_local, read_local],
         extensions=["tfs_provenance"],
     )
     updates = await capture_events(ctx.bus, InvocationContextUpdate)
@@ -520,11 +537,14 @@ async def test_mid_turn_user_inject_stays_verified_in_live_turn_and_conservative
     await ctx.bus.publish(UserInject(text="保留原时区"))
     release.set()
     await wait_for_idle(ctx)
-    # Turn 1 had zero false unverified notices during live UserInject.
     assert updates == []
-    # Next turn replays UserInject as source='unknown' on 0.41.0, so conservative notice activates.
     await ctx.send_message("给个示例")
-    assert any(u.action == "update" and u.extension_id == "tfs_provenance" for u in updates)
+    assert updates == []
+    await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+    await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    install_tools(monkeypatch, [pause_local, read_local])
+    await ctx.send_message("继续核对")
+    assert updates == []
 
 
 async def test_first_request_failure_retry_preserves_prefix_and_emits_no_notice(
@@ -718,12 +738,39 @@ async def test_compactions_dropped_archive_and_formal_approval_stay_pure(
     assert "[TFS-MLS Provenance Notice]" not in row["user"]
 
 
-async def test_phase4_last_words_reproduces_upstream_host_drop_until_host_fixed(
-    make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Real engine Skill -> large local reads -> Phase 4: records the upstream 0.41.0 host limitation."""
-    from tests.support.phase4_stubs import StubLastWordsGenerator
+def _encode_replay_wire(messages: Any, options: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(messages, ContextMessages):
+        messages = copy.copy(messages)
+        messages.observer = lambda *args: None
+    r = build_responses_request(messages, options, variant=OPENAI_RESPONSES, model="model")
+    ds = build_responses_request(messages, options, variant=DEEPSEEK_RESPONSES, model="model")
+    c = build_chat_request(messages, options, variant=OPENAI, model="model")
+    a = build_anthropic_request(
+        messages,
+        options,
+        {},
+        model="model",
+        base_url="https://api.anthropic.com",
+        default_headers={},
+    ).request
+    out: dict[str, Any] = {}
+    for name, builder, body, field_name in (
+        ("responses", responses_context_item, r, "input"),
+        ("deepseek_responses", responses_context_item, ds, "input"),
+        ("cc", chat_context_item, c, "messages"),
+        ("anthropic", anthropic_context_item, a, "messages"),
+    ):
+        if isinstance(messages, ContextMessages):
+            finalize_context(body, messages, lambda *_: None, builder, field=field_name)
+        out[name] = body[field_name]
+    return out
 
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_phase4_last_words_reuses_tfs_provenance_prefix_across_all_codecs(
+    make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stream: bool
+) -> None:
+    """PR #623: real LastWordsGenerator shares exact TFS provenance prefix across all 4 wire codecs."""
     install_file_extension(monkeypatch, "tfs_provenance", EXT_SOURCE)
 
     @tool(name="skill_stub", description="Load skill")
@@ -731,49 +778,65 @@ async def test_phase4_last_words_reproduces_upstream_host_drop_until_host_fixed(
         return f"# Skill {name}\nProceed within scope."
 
     @tool(name="read_huge", description="Read large file")
-    def read_huge(idx: int) -> str:
-        return f"file_{idx}: " + ("word " * 8000)
+    def read_huge(part: int) -> str:
+        return f"file={part}\n" + ("code " * 2300)
 
     set_tool_kind(skill_stub, KIND_SKILL)
     set_tool_kind(read_huge, KIND_FILESYSTEM_READ)
 
+    calls = [MockResponse(tool_calls=[("skill_stub", "s1", {"name": "demo"})])]
+    calls.extend(MockResponse(tool_calls=[("read_huge", f"r{i}", {"part": i})]) for i in range(6))
+    calls.append(MockResponse(text="all done"))
     ctx = await make_pipeline_ctx(
-        [
-            MockResponse(tool_calls=[("skill_stub", "s1", {"name": "demo"})]),
-            MockResponse(tool_calls=[("read_huge", "r1", {"idx": 1})]),
-            MockResponse(tool_calls=[("read_huge", "r2", {"idx": 2})]),
-            MockResponse(tool_calls=[("read_huge", "r3", {"idx": 3})]),
-            MockResponse(tool_calls=[("read_huge", "r4", {"idx": 4})]),
-            MockResponse(tool_calls=[("read_huge", "r5", {"idx": 5})]),
-            MockResponse(text="all done"),
-        ],
+        calls,
         tools=[skill_stub, read_huge],
         extensions=["tfs_provenance"],
+        stream=stream,
         compaction=CompactionConfig(enabled=True),
         max_context_tokens=48_000,
     )
-    await ctx.send_message("Run skill and summarize large local files")
-
-    call_texts = [
-        "\n".join((c.text or "") for m in msgs for c in m.contents) for msgs, _ in ctx.mock_client.call_history
-    ]
-    assert len(call_texts) >= 4
-    assert any("[TFS-MLS Provenance Notice]" in t and "skill" in t for t in call_texts)
-    assert any("folded into compacted session history" in t for t in call_texts)
-
     executor = ctx.engine.current.loaded.bindings
     assert executor is not None
     strategy = executor._compaction_strategy
     assert strategy is not None
-    generator = strategy._last_words_generator
-    assert isinstance(generator, StubLastWordsGenerator)
-    assert len(generator.calls) >= 1, "Expected Phase 4 LastWordsGenerator side call to trigger under 48k compaction"
+    gen = LastWordsGenerator(
+        profile=ModelProfile(
+            id="mock", name="mock", model_id="mock", max_context_tokens=48_000, max_output_tokens=1200
+        ),
+        template="",
+        max_output_tokens=1200,
+        log_dir=tmp_path,
+    )
+    strategy.set_last_words_generator(gen)
 
-    # Record upstream 0.41.0 limitation: Phase 4 side-call entry_messages omit mid-history extension notices.
-    entry_msgs = generator.calls[0]["entry_messages"] or ()
-    assert len(entry_msgs) > 0
-    entry_text = "\n".join((c.text or "") for m in entry_msgs for c in m.contents)
-    assert "[TFS-MLS Provenance Notice]" not in entry_text
+    cli = ctx.mock_client
+    original = cli._inner_get_response
+    captured_wire: list[tuple[bool, dict[str, Any]]] = []
+    updates = await capture_events(ctx.bus, InvocationContextUpdate)
+
+    def _capture(*, messages, stream, options, **kwargs):
+        side = bool(kwargs.get("_chrys_request_role"))
+        if side:
+            cli._responses.insert(cli._call_index, MockResponse(text=long_structured_note()))
+        captured_wire.append((side, _encode_replay_wire(messages, options)))
+        return original(messages=messages, stream=stream, options=options, **kwargs)
+
+    cli._inner_get_response = _capture
+    try:
+        await ctx.send_message("Run skill and summarize large local files")
+    finally:
+        cli._inner_get_response = original
+        await gen.aclose()
+
+    side_idx = next(i for i, (side, _) in enumerate(captured_wire) if side)
+    assert side_idx > 0
+    for codec, main_wire in captured_wire[side_idx - 1][1].items():
+        side_wire = captured_wire[side_idx][1][codec]
+        assert "[TFS-MLS Provenance Notice]" in str(main_wire), codec
+        assert side_wire[: len(main_wire)] == main_wire, codec
+        assert "<current_task_request>" in str(side_wire[-1]), codec
+    assert any("skill" in (u.display or "") for u in updates)
+    assert any("folded_history" in (u.display or "") for u in updates)
 
 
 async def test_real_engine_host_delivery_75_web_fetches_and_new_mcp(
@@ -1735,3 +1798,244 @@ async def test_eviction_over_256_one_folded_and_one_new_preserves_folded_history
     assert "folded_history" in (upd2.display or "")
     assert "Active untrusted/scoped channels in current messages: web_fetch." in upd2.text
     assert "mcp" not in upd2.text
+
+
+async def test_hook_notice_lifecycle_engine_and_removed_hook_notices_withdraw(
+    make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #623: queued hook reminder activates hook_notice; abandoned/restored turn withdraws cleanly."""
+    install_file_extension(monkeypatch, "tfs_provenance", EXT_SOURCE)
+    ctx = await make_pipeline_ctx(
+        [MockResponse(text="hook-acknowledged"), MockResponse(text="clean-next")],
+        extensions=["tfs_provenance"],
+    )
+    updates = await capture_events(ctx.bus, InvocationContextUpdate)
+    ctx.engine.current.loaded.reminder_middleware.queue_hook_reminders(["external hook notice"], for_next_turn=True)
+
+    started = asyncio.Event()
+
+    async def _pause_before_send(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctx.mock_client, "_prepare_messages_for_model_call", _pause_before_send)
+        await ctx.bus.publish(UserMessage(text="turn interrupted"), raise_handler_errors=True)
+        await asyncio.wait_for(started.wait(), ENGINE_TURN_TIMEOUT)
+        await ctx.send_interrupt()
+        await wait_for_idle(ctx)
+
+    # Retry succeeds while hook reminder is still pending in live turn -> notice active.
+    from chrys.foundation.events.types import UserRetry
+
+    await ctx.bus.publish(UserRetry(), raise_handler_errors=True)
+    await wait_for_idle(ctx)
+    assert any(u.action == "update" and "hook_notice" in (u.display or "") for u in updates)
+
+    # Now verify abandonment + restore cleanly clears removed_hook_notices before next turn.
+    pre = len(updates)
+    ctx2 = await make_pipeline_ctx([MockResponse(text="replacement-ok")], extensions=["tfs_provenance"])
+    updates2 = await capture_events(ctx2.bus, InvocationContextUpdate)
+    ctx2.engine.current.loaded.reminder_middleware.queue_hook_reminders(["ephemeral hook"], for_next_turn=True)
+    started2 = asyncio.Event()
+
+    async def _pause2(*args: Any, **kwargs: Any) -> Any:
+        started2.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctx2.mock_client, "_prepare_messages_for_model_call", _pause2)
+        await ctx2.bus.publish(UserMessage(text="abandon turn"), raise_handler_errors=True)
+        await asyncio.wait_for(started2.wait(), ENGINE_TURN_TIMEOUT)
+        await ctx2.send_interrupt()
+        await wait_for_idle(ctx2)
+
+    await ctx2.bus.publish(SessionNew(), raise_handler_errors=True)
+    await ctx2.engine.on_session_restore(SessionRestore(session_id=ctx2.session_id, require_leave_confirmation=False))
+    await ctx2.send_message("clean replacement")
+    assert len(updates) == pre
+    assert all(u.action == "withdraw" for u in updates2 if u.extension_id == "tfs_provenance")
+    final_text = "\n".join((c.text or "") for m in ctx2.mock_client.call_history[-1][0] for c in m.contents)
+    assert "[TFS-MLS Provenance Notice]" not in final_text
+
+
+async def test_visible_context_hook_folding_vs_withdrawal_and_legacy_reminders(tmp_path: Path) -> None:
+    """Folding a HookNotice shifts to folded_history; removed_hook_notices withdraws; legacy_reminders warns."""
+    mod = _load_provenance_module()
+    rt = mod.ProvenanceRuntime()
+    tctx = ToolContext.for_testing(tmp_path, runtime=rt)
+
+    user_msg = RequestMessage(role="user", source="human_user", text="hi", calls=(), results=())
+    n1 = HookNotice("hn_1")
+
+    # 1. HookNotice present in visible_context activates hook_notice.
+    upd1 = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_h1",
+            history_version="hv_1",
+            messages=(user_msg,),
+            incremental=False,
+            states=(),
+            visible_context=ContextView(items=(n1,), incomplete_reason=None),
+        )
+    )
+    assert upd1 is not None and upd1.text is not None
+    assert "hook_notice" in upd1.text
+    st1 = ContextState(key=mod.CONTEXT_KEY, version=1, text=upd1.text, visible_version=1, confirmed=True)
+
+    # 2. Compaction hides HookNotice without removing it -> shifts to folded_history (no live hook_notice claim).
+    upd_fold = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_h2",
+            history_version="hv_2",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st1,),
+            visible_context=ContextView(items=(HistorySummary("history_fold"),), incomplete_reason=None),
+        )
+    )
+    assert upd_fold is not None and upd_fold.text is not None
+    assert upd_fold.display == "TFS boundary (folded_history)"
+    assert "hook_notice" not in (upd_fold.display or "")
+    st2 = ContextState(key=mod.CONTEXT_KEY, version=2, text=upd_fold.text, visible_version=2, confirmed=True)
+
+    # 3. Host removes the last carrier -> removed_hook_notices triggers clean withdraw().
+    await mod.sync_history_change(
+        HistoryChange(
+            context=tctx,
+            event_id="hc_h",
+            history_version="hv_3",
+            reason="withdraw",
+            removed_hook_notices=(n1,),
+        )
+    )
+    upd_withdraw = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_h3",
+            history_version="hv_3",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st2,),
+            visible_context=ContextView(items=(), incomplete_reason=None),
+        )
+    )
+    assert upd_withdraw is not None and upd_withdraw.text is None
+
+    # 4. Pre-#623 restored session with legacy_reminders stays conservative.
+    upd_legacy = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_h4",
+            history_version="hv_4",
+            messages=(user_msg,),
+            incremental=False,
+            states=(),
+            visible_context=ContextView(items=(), incomplete_reason="legacy_reminders"),
+        )
+    )
+    assert upd_legacy is not None and "hook_notice" in (upd_legacy.text or "")
+
+
+async def test_visible_context_catalogs_unknown_prefix_and_progress_note_distinction(tmp_path: Path) -> None:
+    """skills/mcp catalogs track cleanly, persist across unknown_prefix, and progress_note never triggers fold."""
+    mod = _load_provenance_module()
+    rt = mod.ProvenanceRuntime()
+    tctx = ToolContext.for_testing(tmp_path, runtime=rt)
+    user_msg = RequestMessage(role="user", source="human_user", text="go", calls=(), results=())
+
+    # Progress note alone on a clean session must NOT set folded_history or emit a notice.
+    upd_clean_progress = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p0",
+            history_version="hv_0",
+            messages=(user_msg,),
+            incremental=False,
+            states=(),
+            visible_context=ContextView(items=(HistorySummary("progress_note"),), incomplete_reason=None),
+        )
+    )
+    assert upd_clean_progress is None
+
+    # Skills + MCP catalogs in view activate mcp_catalog and skill_catalog.
+    upd_cat = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_c1",
+            history_version="hv_1",
+            messages=(user_msg,),
+            incremental=False,
+            states=(),
+            visible_context=ContextView(items=(Catalog("skills"), Catalog("mcp")), incomplete_reason=None),
+        )
+    )
+    assert upd_cat is not None and upd_cat.text is not None
+    assert "mcp_catalog" in upd_cat.text and "skill_catalog" in upd_cat.text
+    st1 = ContextState(key=mod.CONTEXT_KEY, version=1, text=upd_cat.text, visible_version=1, confirmed=True)
+
+    # Incremental request with unknown_prefix retains prior active catalogs conservatively.
+    upd_unk = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_c2",
+            history_version="hv_2",
+            messages=(),
+            incremental=True,
+            states=(st1,),
+            visible_context=ContextView(items=(), incomplete_reason="unknown_prefix"),
+        )
+    )
+    assert upd_unk is None
+    assert rt.active_catalogs == ["mcp_catalog", "skill_catalog"]
+
+    # When complete view reports catalogs withdrawn, notice withdraws cleanly.
+    upd_off = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_c3",
+            history_version="hv_3",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st1,),
+            visible_context=ContextView(items=(), incomplete_reason=None),
+        )
+    )
+    assert upd_off is not None and upd_off.text is None
+
+
+async def test_snapshot_roundtrip_and_malformed_validation_for_hooks_and_catalogs(tmp_path: Path) -> None:
+    """New hook_notices / active_catalogs snapshot fields roundtrip and tolerate malformed payloads."""
+    mod = _load_provenance_module()
+    bad = b'{"hook_notices":[["bad",123],["",true]],"active_catalogs":["bad","skill_catalog"],"legacy_hook_reminders":"yes"}'
+    rt_bad = mod.ProvenanceRuntime.from_snapshot(bad)
+    assert len(rt_bad.hook_notices) == 0
+    assert rt_bad.active_catalogs == ["skill_catalog"]
+    assert rt_bad.legacy_hook_reminders is False
+
+    rt = mod.ProvenanceRuntime(
+        active_catalogs=["mcp_catalog", "skill_catalog"],
+        evicted_hook_notices=True,
+        legacy_hook_reminders=True,
+    )
+    rt.hook_notices["hn_live"] = False
+    rt.hook_notices["hn_fold"] = True
+    restored = mod.ProvenanceRuntime.from_snapshot(rt.snapshot())
+    assert list(restored.hook_notices.items()) == [("hn_live", False), ("hn_fold", True)]
+    assert restored.active_catalogs == ["mcp_catalog", "skill_catalog"]
+    assert restored.evicted_hook_notices is True
+    assert restored.legacy_hook_reminders is True
+
+    # Reset clears hook/catalog/legacy flags cleanly.
+    await mod.sync_history_change(
+        HistoryChange(
+            context=ToolContext.for_testing(tmp_path, runtime=restored),
+            event_id="hc_rst",
+            history_version="hv_r",
+            reason="reset",
+            reset=True,
+        )
+    )
+    assert restored.snapshot() is None
