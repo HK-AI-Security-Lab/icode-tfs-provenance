@@ -38,12 +38,12 @@ icode run --agent hk-ai-security-lab/tfs-provenance:agent/tfs-code "Analyze this
 - **Hot-Load Resilience**: Reconstructs visible tool channels directly from `RequestResult.kind` even if the extension is enabled mid-session after earlier tool calls.
 - **Verified Mid-Turn Steer Replay & Conservative Unknown Notices (#623)**: `UserInject` / `UserRetry` guidance retains `human_user` across replay and `SessionRestore` (zero false notices), while `msg.source == "unknown"` triggers conservative provenance reminders rather than inheriting human authority (never equating same-text matches across turns). Note: these checks validate engineering/context-state regressions; full end-to-end security/cache benchmarks on `0.3.0` remain separate.
 - **Phase 4 Prefix Reuse (#623)**: Under 48k compaction with `LastWordsGenerator`, Phase 4 progress-summary requests share confirmed `tfs_provenance` prefix placements across `responses`, `deepseek_responses`, `cc`, and `anthropic` codecs without duplicate `InvocationContextUpdate` events.
-- **Compaction vs. Rollback**: Retracts (`withdraw`) provenance when all tracked entries and hook notices are rolled back/removed via `on_history_change` (256-entry active ledger + 4,096-entry evicted metadata/digest index preserves exact per-channel rollback and full retraction up to 4,352 calls); when compacted out of active messages (`has_compacted_history` or Phase 4 `progress_note`), retains `folded_history` without re-activating folded tools or folded hooks across continuations/partial rollbacks.
+- **Compaction vs. Rollback**: Retracts (`withdraw`) provenance when all tracked entries and hook notices are rolled back/removed via `on_history_change` (256-entry active ledger + 4,096-entry evicted metadata/digest index and 4,352-entry `op_to_reply` tracking preserve exact per-channel rollback and full retraction up to 4,352 calls, including single replies emitting >256 calls); folded transitions follow `visible_context.has_compacted_history` (`history_fold` / `tool_group`), while `progress_note` alone or empty summaries never trigger `folded_history`.
 
 ## Standalone Tests & Reproducing Evaluation Runs
 
 1. Point `ICODE_REPO_PATH` to a clean iCode checkout at `openJiuwen-ai/iCode@a78c1af5` (`>= 0.41.0` + PR `#623`, GitHub merge `835095b9` / GitCode mirror `!414` commit `a78c1af5`) with `uv sync --dev` installed.
-2. Run without creating `.ruff_cache` or `.pytest_cache` inside the bundle directory (so `icode plugin pack` stays clean); the suite currently covers 40 unit, wire-encoding, #623 Phase 4 / hook / catalog / compaction-rollback, and bundle lifecycle tests:
+2. Run without creating `.ruff_cache` or `.pytest_cache` inside the bundle directory (so `icode plugin pack` stays clean); the suite currently covers 41 unit, wire-encoding, #623 Phase 4 / hook / catalog / compaction-rollback, and bundle lifecycle tests:
 
 ```bash
 cd tfs-provenance-plugin

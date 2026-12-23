@@ -849,10 +849,9 @@ async def test_phase4_last_words_reuses_tfs_provenance_prefix_across_all_codecs(
         assert "[TFS-MLS Provenance Notice]" in str(main_wire), codec
         assert side_wire[: len(main_wire)] == main_wire, codec
         assert "<current_task_request>" in str(side_wire[-1]), codec
-    # Exactly 2 updates total (skill + folded_history), proving zero duplicate delivery across Phase 4 replay.
-    assert len(updates) == 2
+    # Exactly 1 update total (skill retained without phantom folded_history because Phase 4 progress_note keeps has_compacted_history=False).
+    assert len(updates) == 1
     assert updates[0].display == "TFS boundary (skill)"
-    assert updates[1].display == "TFS boundary (folded_history)"
 
 
 async def test_real_engine_host_delivery_75_web_fetches_and_new_mcp(
@@ -2093,7 +2092,7 @@ async def test_snapshot_roundtrip_and_malformed_validation_for_hooks_and_catalog
 
 
 async def test_existing_sources_with_progress_note_only_do_not_trigger_folded_history(tmp_path: Path) -> None:
-    """When HookNotice disappears under progress_note only (has_compacted_history=False) or view has no summaries, folded_history stays False."""
+    """When HookNotice/web_fetch disappear under progress_note (has_compacted_history=False) or empty view, folded_history stays False and never sticks."""
     mod = _load_provenance_module()
     rt = mod.ProvenanceRuntime()
     tctx = ToolContext.for_testing(tmp_path, runtime=rt)
@@ -2133,13 +2132,13 @@ async def test_existing_sources_with_progress_note_only_do_not_trigger_folded_hi
     assert upd1 is not None and "hook_notice" in (upd1.display or "") and "web_fetch" in (upd1.display or "")
     st1 = ContextState(key=mod.CONTEXT_KEY, version=1, text=upd1.text, visible_version=1, confirmed=True)
 
-    # HookNotice disappears while view has ONLY progress_note (has_compacted_history is False) -> NO folded_history.
+    # Both HookNotice and web_msg omitted from view while ONLY progress_note is present -> NO folded_history.
     upd_prog = await mod.update_provenance_context(
         ModelRequest(
             context=tctx,
             event_id="mr_p2",
             history_version="hv_2",
-            messages=(user_msg, web_msg),
+            messages=(user_msg,),
             incremental=False,
             states=(st1,),
             visible_context=ContextView(items=(HistorySummary("progress_note"),), incomplete_reason=None),
@@ -2148,21 +2147,6 @@ async def test_existing_sources_with_progress_note_only_do_not_trigger_folded_hi
     assert upd_prog is None
     assert rt.folded_untrusted is False
     assert all(not f for f in rt.hook_notices.values())
-
-    # Complete view with NO summaries at all never invents folded_history even if web_msg omits results.
-    upd_no_sum = await mod.update_provenance_context(
-        ModelRequest(
-            context=tctx,
-            event_id="mr_p2b",
-            history_version="hv_2b",
-            messages=(user_msg,),
-            incremental=False,
-            states=(st1,),
-            visible_context=ContextView(items=(), incomplete_reason=None),
-        )
-    )
-    assert upd_no_sum is None
-    assert rt.folded_untrusted is False
 
     # Once real compaction occurs (history_fold -> has_compacted_history is True), folded_history activates cleanly.
     upd_fold = await mod.update_provenance_context(
@@ -2177,6 +2161,104 @@ async def test_existing_sources_with_progress_note_only_do_not_trigger_folded_hi
         )
     )
     assert upd_fold is not None and upd_fold.display == "TFS boundary (folded_history)"
+    st_fold = ContextState(key=mod.CONTEXT_KEY, version=2, text=upd_fold.text, visible_version=2, confirmed=True)
+
+    # Moving back from history_fold to complete empty view or progress_note-only clears stale folded_history state.
+    upd_empty = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p4",
+            history_version="hv_4",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st_fold,),
+            visible_context=ContextView(items=(), incomplete_reason=None),
+        )
+    )
+    assert upd_empty is not None and "folded_history" not in (upd_empty.display or "")
+    st_empty = ContextState(key=mod.CONTEXT_KEY, version=3, text=upd_empty.text, visible_version=3, confirmed=True)
+
+    upd_prog_after = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p5",
+            history_version="hv_5",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st_empty,),
+            visible_context=ContextView(items=(HistorySummary("progress_note"),), incomplete_reason=None),
+        )
+    )
+    assert upd_prog_after is None
+    assert rt.folded_untrusted is False
+    assert all(not f for f in rt.hook_notices.values())
+
+
+async def test_single_reply_with_257_calls_withdraws_cleanly_by_reply_id(tmp_path: Path) -> None:
+    """Single ModelReply containing 257 tool calls retains all op_to_reply mappings for clean reply_id rollback."""
+    mod = _load_provenance_module()
+    rt = mod.ProvenanceRuntime()
+    tctx = ToolContext.for_testing(tmp_path, runtime=rt)
+
+    calls = tuple(
+        ObservedCall(
+            execution_id=f"ex_b{i}",
+            call_id=f"c_b{i}",
+            name="mcp_stub" if i == 0 else "web_fetch_stub",
+            arguments="{}",
+        )
+        for i in range(257)
+    )
+    await mod.track_model_reply(
+        mod.ModelReply(
+            context=tctx,
+            event_id="rep_batch",
+            history_version="hv_0",
+            text="",
+            reasoning=(),
+            summaries=(),
+            calls=calls,
+        )
+    )
+    for i, call in enumerate(calls):
+        await mod.bind_tool_result(
+            ObservedResult(
+                context=tctx,
+                event_id=f"tr_b{i}",
+                history_version="hv_0",
+                call=call,
+                executed_arguments="{}",
+                text="ok",
+                status="success",
+                kind="mcp" if i == 0 else "web_fetch",
+            )
+        )
+    assert rt.active_op_total == 257 and len(rt.evicted_refs) == 1
+    st_prev = ContextState(key=mod.CONTEXT_KEY, version=1, text="active", visible_version=1, confirmed=True)
+
+    await mod.sync_history_change(
+        HistoryChange(
+            context=tctx,
+            event_id="hc_batch",
+            history_version="hv_1",
+            reason="withdraw",
+            invalidated_ids=("rep_batch",),
+        )
+    )
+    assert rt.active_op_total == 0
+    assert rt.untrusted_ops == {} and rt.evicted_refs == {}
+    upd = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_clean",
+            history_version="hv_1",
+            messages=(RequestMessage(role="user", source="human_user", text="clean", calls=(), results=()),),
+            incremental=False,
+            states=(st_prev,),
+            visible_context=ContextView(items=(), incomplete_reason=None),
+        )
+    )
+    assert upd is not None and upd.text is None
 
 
 async def test_hook_notices_over_256_eviction_followed_by_full_withdrawal_clears_notice(tmp_path: Path) -> None:

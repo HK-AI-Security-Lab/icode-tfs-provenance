@@ -322,7 +322,7 @@ class ProvenanceRuntime:
         if isinstance(raw_replies, list):
             for item in raw_replies:
                 if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], str):
-                    _bounded_set(rt.op_to_reply, item[0], item[1])
+                    _bounded_set(rt.op_to_reply, item[0], item[1], limit=MAX_TRACKED_ENTRIES + MAX_EVICTED_REFS)
         sticky = data.get("sticky_control_sources")
         if isinstance(sticky, list):
             rt.sticky_control_sources = [
@@ -389,7 +389,12 @@ async def track_model_reply(event: ModelReply) -> None:
     rt = _require_runtime(event.context)
     for call in event.calls:
         if call.execution_id:
-            _bounded_set(rt.op_to_reply, call.execution_id, event.event_id)
+            _bounded_set(
+                rt.op_to_reply,
+                call.execution_id,
+                event.event_id,
+                limit=MAX_TRACKED_ENTRIES + MAX_EVICTED_REFS,
+            )
 
 
 @_extension.on_tool_result
@@ -504,11 +509,9 @@ def _sync_visible_context(rt: ProvenanceRuntime, view: ContextView) -> tuple[set
         # progress_note alone sets has_compacted_history=False and must never invent folded_history.
         mark_folded = view.has_compacted_history is True
         for nid in list(rt.hook_notices):
-            rt.hook_notices[nid] = False if nid in visible_hook_ids else (rt.hook_notices[nid] or mark_folded)
+            rt.hook_notices[nid] = False if nid in visible_hook_ids else mark_folded
         for dig in list(rt.evicted_hook_refs):
-            rt.evicted_hook_refs[dig] = (
-                False if dig in visible_hook_digests else (rt.evicted_hook_refs[dig] or mark_folded)
-            )
+            rt.evicted_hook_refs[dig] = False if dig in visible_hook_digests else mark_folded
     elif view.incomplete_reason == "legacy_reminders":
         rt.legacy_hook_reminders = True
 
@@ -635,10 +638,9 @@ async def update_provenance_context(request: ModelRequest) -> ContextUpdate | No
     else:
         rt.sticky_control_sources = sorted(live_control_sources)
         active_tools = set(live_tool_sources)
-        # Treat disappeared tool results as compacted only when host view reports compaction/progress summaries
-        # (has_compacted_history for history_fold/tool_group, or progress_note for Phase 4 current-turn drop)
-        # or prefix is unknown; a complete view with no summaries never fabricates folded_history.
-        can_mark_folded = view.has_compacted_history is not False or bool(view.summaries)
+        # Only treat disappeared tool results as compacted when host view reports has_compacted_history
+        # (True for history_fold/tool_group, None for unknown_prefix). Progress notes alone keep False.
+        can_mark_folded = view.has_compacted_history is not False
         has_folded = False
         for op_key, info in rt.untrusted_ops.items():
             cid = info.get("call_id")
