@@ -520,6 +520,18 @@ async def test_mid_turn_user_inject_preserves_verified_identity_across_replay_an
 
     set_tool_kind(pause_local, KIND_FILESYSTEM_READ)
     install_file_extension(monkeypatch, "tfs_provenance", EXT_SOURCE)
+    install_file_extension(
+        monkeypatch,
+        "identity_probe",
+        (
+            "from chrys.extensions import Extension\n"
+            "extension = Extension()\n"
+            "sources = []\n"
+            "@extension.before_model\n"
+            "async def _rec(request):\n"
+            "    sources.extend(m.source for m in request.messages if m.text == '保留原时区')\n"
+        ),
+    )
     read_local = _make_local_tool()
     ctx = await make_pipeline_ctx(
         [
@@ -529,7 +541,7 @@ async def test_mid_turn_user_inject_preserves_verified_identity_across_replay_an
             MockResponse(text="turn3-restored"),
         ],
         tools=[pause_local, read_local],
-        extensions=["tfs_provenance"],
+        extensions=["tfs_provenance", "identity_probe"],
     )
     updates = await capture_events(ctx.bus, InvocationContextUpdate)
     await ctx.bus.publish(UserMessage(text="检查配置"))
@@ -545,6 +557,8 @@ async def test_mid_turn_user_inject_preserves_verified_identity_across_replay_an
     install_tools(monkeypatch, [pause_local, read_local])
     await ctx.send_message("继续核对")
     assert updates == []
+    probe = sys.modules["_chrys_extension_identity_probe"]
+    assert probe.sources == ["human_user", "human_user", "human_user"]
 
 
 async def test_first_request_failure_retry_preserves_prefix_and_emits_no_notice(
@@ -835,8 +849,10 @@ async def test_phase4_last_words_reuses_tfs_provenance_prefix_across_all_codecs(
         assert "[TFS-MLS Provenance Notice]" in str(main_wire), codec
         assert side_wire[: len(main_wire)] == main_wire, codec
         assert "<current_task_request>" in str(side_wire[-1]), codec
-    assert any("skill" in (u.display or "") for u in updates)
-    assert any("folded_history" in (u.display or "") for u in updates)
+    # Exactly 2 updates total (skill + folded_history), proving zero duplicate delivery across Phase 4 replay.
+    assert len(updates) == 2
+    assert updates[0].display == "TFS boundary (skill)"
+    assert updates[1].display == "TFS boundary (folded_history)"
 
 
 async def test_real_engine_host_delivery_75_web_fetches_and_new_mcp(
@@ -1563,7 +1579,7 @@ async def test_eviction_over_256_followed_by_tail_withdraw_keeps_evicted_mcp(tmp
         )
     )
     assert rt.active_op_total == 1
-    assert "mcp" in rt.active_tool_channels
+    assert rt.active_tool_channels == ["mcp"]
 
     upd_inc = await mod.update_provenance_context(
         ModelRequest(
@@ -1575,8 +1591,10 @@ async def test_eviction_over_256_followed_by_tail_withdraw_keeps_evicted_mcp(tmp
             states=(st_full,),
         )
     )
-    # Must never withdraw active mcp notice when only the 256 tail web_fetch entries were rolled back.
-    assert upd_inc is None or (upd_inc.text is not None and "mcp" in upd_inc.text)
+    # Tail web_fetch withdrawal leaves only evicted mcp active without stale web_fetch carryover.
+    assert upd_inc is not None and upd_inc.text is not None
+    assert upd_inc.display == "TFS boundary (mcp)"
+    assert "mcp" in upd_inc.text and "web_fetch" not in upd_inc.text
 
     # Also verify snapshot roundtrip preserves evicted_refs and withdrawing the earliest evicted mcp cleans up completely.
     restored_rt = mod.ProvenanceRuntime.from_snapshot(rt.snapshot())
@@ -1825,16 +1843,31 @@ async def test_hook_notice_lifecycle_engine_and_removed_hook_notices_withdraw(
         await ctx.send_interrupt()
         await wait_for_idle(ctx)
 
-    # Retry succeeds while hook reminder is still pending in live turn -> notice active.
+    # Retry succeeds while hook reminder is still pending in live turn -> exactly 1 update with hook_notice.
     from chrys.foundation.events.types import UserRetry
 
     await ctx.bus.publish(UserRetry(), raise_handler_errors=True)
     await wait_for_idle(ctx)
-    assert any(u.action == "update" and "hook_notice" in (u.display or "") for u in updates)
+    assert len(updates) == 1
+    assert updates[0].action == "update" and updates[0].display == "TFS boundary (hook_notice)"
 
-    # Now verify abandonment + restore cleanly clears removed_hook_notices before next turn.
-    pre = len(updates)
-    ctx2 = await make_pipeline_ctx([MockResponse(text="replacement-ok")], extensions=["tfs_provenance"])
+    # Now verify abandonment + restore observes notice before pause, then fires removed_hook_notices and cleans up.
+    install_file_extension(
+        monkeypatch,
+        "hook_probe",
+        (
+            "from chrys.extensions import Extension\n"
+            "extension = Extension()\n"
+            "shown, removed = [], []\n"
+            "@extension.before_model\n"
+            "async def _obs(req):\n"
+            "    shown.extend(n.notice_id for n in req.visible_context.hook_notices)\n"
+            "@extension.on_history_change\n"
+            "async def _chg(ev):\n"
+            "    removed.extend(n.notice_id for n in ev.removed_hook_notices)\n"
+        ),
+    )
+    ctx2 = await make_pipeline_ctx([MockResponse(text="replacement-ok")], extensions=["tfs_provenance", "hook_probe"])
     updates2 = await capture_events(ctx2.bus, InvocationContextUpdate)
     ctx2.engine.current.loaded.reminder_middleware.queue_hook_reminders(["ephemeral hook"], for_next_turn=True)
     started2 = asyncio.Event()
@@ -1850,11 +1883,14 @@ async def test_hook_notice_lifecycle_engine_and_removed_hook_notices_withdraw(
         await ctx2.send_interrupt()
         await wait_for_idle(ctx2)
 
+    hook_probe = sys.modules["_chrys_extension_hook_probe"]
+    assert len(hook_probe.shown) == 1 and hook_probe.removed == []
+
     await ctx2.bus.publish(SessionNew(), raise_handler_errors=True)
     await ctx2.engine.on_session_restore(SessionRestore(session_id=ctx2.session_id, require_leave_confirmation=False))
     await ctx2.send_message("clean replacement")
-    assert len(updates) == pre
-    assert all(u.action == "withdraw" for u in updates2 if u.extension_id == "tfs_provenance")
+    assert hook_probe.removed == hook_probe.shown
+    assert len(updates2) == 0
     final_text = "\n".join((c.text or "") for m in ctx2.mock_client.call_history[-1][0] for c in m.contents)
     assert "[TFS-MLS Provenance Notice]" not in final_text
 
@@ -2007,28 +2043,43 @@ async def test_visible_context_catalogs_unknown_prefix_and_progress_note_distinc
 
 
 async def test_snapshot_roundtrip_and_malformed_validation_for_hooks_and_catalogs(tmp_path: Path) -> None:
-    """New hook_notices / active_catalogs snapshot fields roundtrip and tolerate malformed payloads."""
+    """New hook/catalog/channel snapshot fields validate whitelists and roundtrip cleanly."""
     mod = _load_provenance_module()
-    bad = b'{"hook_notices":[["bad",123],["",true]],"active_catalogs":["bad","skill_catalog"],"legacy_hook_reminders":"yes"}'
+    bad = (
+        b'{"untrusted_ops":[["op_bad",{"channel":"bogus_channel","call_id":"c1"}]],'
+        b'"evicted_refs":[["ek_bad",{"channel":"bogus_channel","folded":false,"tokens":["ab"]}]],'
+        b'"active_tool_channels":["bogus_channel","mcp"],'
+        b'"hook_notices":[["bad",123],["",true]],'
+        b'"evicted_hook_refs":[["",true],["dig_bad",1]],'
+        b'"active_catalogs":["bad","skill_catalog"],"legacy_hook_reminders":"yes"}'
+    )
     rt_bad = mod.ProvenanceRuntime.from_snapshot(bad)
+    assert len(rt_bad.untrusted_ops) == 0
+    assert len(rt_bad.evicted_refs) == 0
+    assert rt_bad.active_tool_channels == ["mcp"]
     assert len(rt_bad.hook_notices) == 0
+    assert len(rt_bad.evicted_hook_refs) == 0
     assert rt_bad.active_catalogs == ["skill_catalog"]
     assert rt_bad.legacy_hook_reminders is False
 
     rt = mod.ProvenanceRuntime(
         active_catalogs=["mcp_catalog", "skill_catalog"],
-        evicted_hook_notices=True,
+        hook_overflow=True,
+        evicted_overflow=True,
         legacy_hook_reminders=True,
     )
     rt.hook_notices["hn_live"] = False
     rt.hook_notices["hn_fold"] = True
+    rt.evicted_hook_refs["deadbeef01020304"] = False
     restored = mod.ProvenanceRuntime.from_snapshot(rt.snapshot())
     assert list(restored.hook_notices.items()) == [("hn_live", False), ("hn_fold", True)]
+    assert list(restored.evicted_hook_refs.items()) == [("deadbeef01020304", False)]
     assert restored.active_catalogs == ["mcp_catalog", "skill_catalog"]
-    assert restored.evicted_hook_notices is True
+    assert restored.hook_overflow is True
+    assert restored.evicted_overflow is True
     assert restored.legacy_hook_reminders is True
 
-    # Reset clears hook/catalog/legacy flags cleanly.
+    # Reset clears hook/catalog/legacy/overflow flags cleanly.
     await mod.sync_history_change(
         HistoryChange(
             context=ToolContext.for_testing(tmp_path, runtime=restored),
@@ -2039,3 +2090,139 @@ async def test_snapshot_roundtrip_and_malformed_validation_for_hooks_and_catalog
         )
     )
     assert restored.snapshot() is None
+
+
+async def test_existing_sources_with_progress_note_only_do_not_trigger_folded_history(tmp_path: Path) -> None:
+    """When HookNotice disappears under progress_note only (has_compacted_history=False) or view has no summaries, folded_history stays False."""
+    mod = _load_provenance_module()
+    rt = mod.ProvenanceRuntime()
+    tctx = ToolContext.for_testing(tmp_path, runtime=rt)
+    user_msg = RequestMessage(role="user", source="human_user", text="go", calls=(), results=())
+    n1 = HookNotice("hn_prog")
+
+    await mod.bind_tool_result(
+        ObservedResult(
+            context=tctx,
+            event_id="tr_p",
+            history_version="hv_1",
+            call=ObservedCall(execution_id="ex_wp", call_id="wp1", name="web_fetch_stub", arguments="{}"),
+            executed_arguments="{}",
+            text="ext",
+            status="success",
+            kind="web_fetch",
+        )
+    )
+    web_msg = RequestMessage(
+        role="tool",
+        source="untrusted_tool",
+        text="",
+        calls=(),
+        results=(RequestResult(call_id="wp1", execution_id="ex_wp", text="ext", kind="web_fetch"),),
+    )
+    upd1 = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p1",
+            history_version="hv_1",
+            messages=(user_msg, web_msg),
+            incremental=False,
+            states=(),
+            visible_context=ContextView(items=(n1,), incomplete_reason=None),
+        )
+    )
+    assert upd1 is not None and "hook_notice" in (upd1.display or "") and "web_fetch" in (upd1.display or "")
+    st1 = ContextState(key=mod.CONTEXT_KEY, version=1, text=upd1.text, visible_version=1, confirmed=True)
+
+    # HookNotice disappears while view has ONLY progress_note (has_compacted_history is False) -> NO folded_history.
+    upd_prog = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p2",
+            history_version="hv_2",
+            messages=(user_msg, web_msg),
+            incremental=False,
+            states=(st1,),
+            visible_context=ContextView(items=(HistorySummary("progress_note"),), incomplete_reason=None),
+        )
+    )
+    assert upd_prog is None
+    assert rt.folded_untrusted is False
+    assert all(not f for f in rt.hook_notices.values())
+
+    # Complete view with NO summaries at all never invents folded_history even if web_msg omits results.
+    upd_no_sum = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p2b",
+            history_version="hv_2b",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st1,),
+            visible_context=ContextView(items=(), incomplete_reason=None),
+        )
+    )
+    assert upd_no_sum is None
+    assert rt.folded_untrusted is False
+
+    # Once real compaction occurs (history_fold -> has_compacted_history is True), folded_history activates cleanly.
+    upd_fold = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_p3",
+            history_version="hv_3",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st1,),
+            visible_context=ContextView(items=(HistorySummary("history_fold"),), incomplete_reason=None),
+        )
+    )
+    assert upd_fold is not None and upd_fold.display == "TFS boundary (folded_history)"
+
+
+async def test_hook_notices_over_256_eviction_followed_by_full_withdrawal_clears_notice(tmp_path: Path) -> None:
+    """Withdrawing all 257 HookNotices (past 256 LRU cap) cleanly emits withdraw('tfs_provenance')."""
+    mod = _load_provenance_module()
+    rt = mod.ProvenanceRuntime()
+    tctx = ToolContext.for_testing(tmp_path, runtime=rt)
+    user_msg = RequestMessage(role="user", source="human_user", text="go", calls=(), results=())
+
+    notices = tuple(HookNotice(f"hn_{i}") for i in range(1, 258))
+    upd1 = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_many_h1",
+            history_version="hv_1",
+            messages=(user_msg,),
+            incremental=False,
+            states=(),
+            visible_context=ContextView(items=notices, incomplete_reason=None),
+        )
+    )
+    assert upd1 is not None and upd1.display == "TFS boundary (hook_notice)"
+    assert len(rt.hook_notices) == mod.MAX_TRACKED_ENTRIES
+    assert len(rt.evicted_hook_refs) == 1
+    assert rt.hook_overflow is False
+    st1 = ContextState(key=mod.CONTEXT_KEY, version=1, text=upd1.text, visible_version=1, confirmed=True)
+
+    await mod.sync_history_change(
+        HistoryChange(
+            context=tctx,
+            event_id="hc_many_h",
+            history_version="hv_2",
+            reason="withdraw",
+            removed_hook_notices=notices,
+        )
+    )
+    assert rt.hook_notices == {} and rt.evicted_hook_refs == {}
+    upd_cleared = await mod.update_provenance_context(
+        ModelRequest(
+            context=tctx,
+            event_id="mr_many_h2",
+            history_version="hv_2",
+            messages=(user_msg,),
+            incremental=False,
+            states=(st1,),
+            visible_context=ContextView(items=(), incomplete_reason=None),
+        )
+    )
+    assert upd_cleared is not None and upd_cleared.text is None

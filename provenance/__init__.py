@@ -46,6 +46,7 @@ HIGH_RISK_TOOL_KINDS: frozenset[str] = frozenset(
         "doc_converter",
     }
 )
+VALID_TOOL_CHANNELS: frozenset[str] = HIGH_RISK_TOOL_KINDS | frozenset({"extension", "hosted"})
 
 _DELEGATED_USER_SOURCES: frozenset[str] = frozenset(
     {
@@ -93,6 +94,7 @@ def _bounded_set(
 
 
 def _record_untrusted_op(rt: ProvenanceRuntime, op_key: str, entry: dict[str, Any]) -> None:
+    rt.evicted_refs.pop(op_key, None)
     if op_key not in rt.untrusted_ops:
         rt.active_op_total += 1
     for ek, ev in _bounded_set(rt.untrusted_ops, op_key, entry):
@@ -104,7 +106,21 @@ def _record_untrusted_op(rt: ProvenanceRuntime, op_key: str, entry: dict[str, An
                 digest = _id_digest(val)
                 if digest not in tokens:
                     tokens.append(digest)
-        _bounded_set(rt.evicted_refs, ek, tokens, limit=MAX_EVICTED_REFS)
+        evicted_meta = {
+            "channel": str(ev["channel"]),
+            "folded": bool(ev.get("folded", False)),
+            "tokens": tokens,
+        }
+        if _bounded_set(rt.evicted_refs, ek, evicted_meta, limit=MAX_EVICTED_REFS):
+            rt.evicted_overflow = True
+
+
+def _record_hook_notice(rt: ProvenanceRuntime, nid: str, *, folded: bool) -> None:
+    digest = _id_digest(nid)
+    rt.evicted_hook_refs.pop(digest, None)
+    for ek, ev_folded in _bounded_set(rt.hook_notices, nid, folded):
+        if _bounded_set(rt.evicted_hook_refs, _id_digest(ek), bool(ev_folded), limit=MAX_EVICTED_REFS):
+            rt.hook_overflow = True
 
 
 def _prune_reply_or_op_ids(rt: ProvenanceRuntime, invalidated_ids: tuple[str, ...]) -> int:
@@ -127,7 +143,8 @@ def _prune_reply_or_op_ids(rt: ProvenanceRuntime, invalidated_ids: tuple[str, ..
     if rt.evicted_refs:
         inv_digests = {_id_digest(item) for item in inv}
         for ek in list(rt.evicted_refs):
-            tokens = rt.evicted_refs[ek]
+            meta = rt.evicted_refs[ek]
+            tokens = meta.get("tokens", ())
             if ek in inv or any(tok in inv_digests for tok in tokens):
                 del rt.evicted_refs[ek]
                 removed += 1
@@ -140,26 +157,30 @@ class ProvenanceRuntime:
 
     # execution_id (or call_id) -> {"channel": str, "call_id": str, "reply_id": str, "folded": bool}
     untrusted_ops: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)
-    # Bounded compact digest index of evicted ops for full-rollback reconciliation
-    evicted_refs: OrderedDict[str, list[str]] = field(default_factory=OrderedDict)
+    # Bounded compact index of evicted ops: ek -> {"channel": str, "folded": bool, "tokens": list[str]}
+    evicted_refs: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)
     # execution_id -> reply_id for rollback / retry invalidation
     op_to_reply: OrderedDict[str, str] = field(default_factory=OrderedDict)
     # user input event_id -> {"source": str, "injected": bool}
     user_inputs: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)
-    # hook notice_id -> folded (False = visible in hook_notices, True = hidden/folded until removed_hook_notices)
+    # hook notice_id -> folded (False = active/live, True = folded into compacted history)
     hook_notices: OrderedDict[str, bool] = field(default_factory=OrderedDict)
+    # Bounded compact digest index of evicted hook notices: digest(notice_id) -> folded
+    evicted_hook_refs: OrderedDict[str, bool] = field(default_factory=OrderedDict)
     # Control-flow provenance categories active across incremental continuations
     sticky_control_sources: list[str] = field(default_factory=list)
-    # Tool channels currently visible in uncompressed messages (never evicted by MAX_TRACKED_ENTRIES)
+    # Tool channels currently visible in uncompressed messages
     active_tool_channels: list[str] = field(default_factory=list)
     # Host-visible untrusted catalogs (e.g. skill_catalog, mcp_catalog) from ContextView.has_catalog
     active_catalogs: list[str] = field(default_factory=list)
     # True once prior untrusted tool ops were compacted out of full-history messages
     folded_untrusted: bool = False
-    # True if untrusted_ops exceeded MAX_TRACKED_ENTRIES and dropped older calls
+    # True if untrusted_ops exceeded MAX_TRACKED_ENTRIES
     evicted_untrusted: bool = False
-    # True if hook_notices exceeded MAX_TRACKED_ENTRIES
-    evicted_hook_notices: bool = False
+    # True if untrusted ops exceeded MAX_TRACKED_ENTRIES + MAX_EVICTED_REFS (4,352 calls)
+    evicted_overflow: bool = False
+    # True if hook notices exceeded MAX_TRACKED_ENTRIES + MAX_EVICTED_REFS (4,352 notices)
+    hook_overflow: bool = False
     # True when restored pre-#623 history contains unattributable legacy reminder events
     legacy_hook_reminders: bool = False
     # Count of distinct active/historical untrusted tool calls not yet rolled back
@@ -174,12 +195,14 @@ class ProvenanceRuntime:
             and not self.op_to_reply
             and not self.user_inputs
             and not self.hook_notices
+            and not self.evicted_hook_refs
             and not self.sticky_control_sources
             and not self.active_tool_channels
             and not self.active_catalogs
             and not self.folded_untrusted
             and not self.evicted_untrusted
-            and not self.evicted_hook_notices
+            and not self.evicted_overflow
+            and not self.hook_overflow
             and not self.legacy_hook_reminders
             and self.active_op_total == 0
             and self.observed_untrusted_calls == 0
@@ -191,12 +214,14 @@ class ProvenanceRuntime:
             "op_to_reply": list(self.op_to_reply.items()),
             "user_inputs": list(self.user_inputs.items()),
             "hook_notices": list(self.hook_notices.items()),
+            "evicted_hook_refs": list(self.evicted_hook_refs.items()),
             "sticky_control_sources": list(self.sticky_control_sources),
             "active_tool_channels": list(self.active_tool_channels),
             "active_catalogs": list(self.active_catalogs),
             "folded_untrusted": self.folded_untrusted,
             "evicted_untrusted": self.evicted_untrusted,
-            "evicted_hook_notices": self.evicted_hook_notices,
+            "evicted_overflow": self.evicted_overflow,
+            "hook_overflow": self.hook_overflow,
             "legacy_hook_reminders": self.legacy_hook_reminders,
             "active_op_total": self.active_op_total,
             "observed_untrusted_calls": self.observed_untrusted_calls,
@@ -225,7 +250,7 @@ class ProvenanceRuntime:
                     folded_val = info.get("folded", False)
                     if (
                         isinstance(channel, str)
-                        and channel
+                        and channel in VALID_TOOL_CHANNELS
                         and isinstance(call_id, str)
                         and isinstance(reply_id, str)
                         and isinstance(folded_val, bool)
@@ -243,15 +268,25 @@ class ProvenanceRuntime:
         raw_evicted = data.get("evicted_refs")
         if isinstance(raw_evicted, list):
             for item in raw_evicted:
-                if (
-                    isinstance(item, list)
-                    and len(item) == 2
-                    and isinstance(item[0], str)
-                    and isinstance(item[1], list)
-                    and len(item[1]) > 0
-                    and all(isinstance(tok, str) and tok for tok in item[1])
-                ):
-                    _bounded_set(rt.evicted_refs, item[0], list(item[1]), limit=MAX_EVICTED_REFS)
+                if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], dict):
+                    meta = item[1]
+                    channel = meta.get("channel")
+                    folded_val = meta.get("folded", False)
+                    tokens = meta.get("tokens")
+                    if (
+                        isinstance(channel, str)
+                        and channel in VALID_TOOL_CHANNELS
+                        and isinstance(folded_val, bool)
+                        and isinstance(tokens, list)
+                        and len(tokens) > 0
+                        and all(isinstance(tok, str) and tok for tok in tokens)
+                    ):
+                        _bounded_set(
+                            rt.evicted_refs,
+                            item[0],
+                            {"channel": channel, "folded": folded_val, "tokens": list(tokens)},
+                            limit=MAX_EVICTED_REFS,
+                        )
         raw_inputs = data.get("user_inputs")
         if isinstance(raw_inputs, list):
             for item in raw_inputs:
@@ -272,6 +307,17 @@ class ProvenanceRuntime:
                     and isinstance(item[1], bool)
                 ):
                     _bounded_set(rt.hook_notices, item[0], item[1])
+        raw_evicted_hooks = data.get("evicted_hook_refs")
+        if isinstance(raw_evicted_hooks, list):
+            for item in raw_evicted_hooks:
+                if (
+                    isinstance(item, list)
+                    and len(item) == 2
+                    and isinstance(item[0], str)
+                    and item[0]
+                    and isinstance(item[1], bool)
+                ):
+                    _bounded_set(rt.evicted_hook_refs, item[0], item[1], limit=MAX_EVICTED_REFS)
         raw_replies = data.get("op_to_reply")
         if isinstance(raw_replies, list):
             for item in raw_replies:
@@ -284,23 +330,23 @@ class ProvenanceRuntime:
             ]
         active_tools = data.get("active_tool_channels")
         if isinstance(active_tools, list):
-            rt.active_tool_channels = sorted({s for s in active_tools if isinstance(s, str) and s})
+            rt.active_tool_channels = sorted(
+                {s for s in active_tools if isinstance(s, str) and s in VALID_TOOL_CHANNELS}
+            )
         catalogs = data.get("active_catalogs")
         valid_catalogs = {label for _, label in _TRACKED_CATALOGS}
         if isinstance(catalogs, list):
             rt.active_catalogs = sorted({s for s in catalogs if isinstance(s, str) and s in valid_catalogs})
-        folded = data.get("folded_untrusted")
-        if isinstance(folded, bool):
-            rt.folded_untrusted = folded
-        evicted = data.get("evicted_untrusted")
-        if isinstance(evicted, bool):
-            rt.evicted_untrusted = evicted
-        evicted_hooks = data.get("evicted_hook_notices")
-        if isinstance(evicted_hooks, bool):
-            rt.evicted_hook_notices = evicted_hooks
-        legacy_hooks = data.get("legacy_hook_reminders")
-        if isinstance(legacy_hooks, bool):
-            rt.legacy_hook_reminders = legacy_hooks
+        for flag_name in (
+            "folded_untrusted",
+            "evicted_untrusted",
+            "evicted_overflow",
+            "hook_overflow",
+            "legacy_hook_reminders",
+        ):
+            val = data.get(flag_name)
+            if isinstance(val, bool):
+                setattr(rt, flag_name, val)
         active_total = data.get("active_op_total", 0)
         if isinstance(active_total, int) and not isinstance(active_total, bool) and active_total >= 0:
             rt.active_op_total = active_total
@@ -381,12 +427,14 @@ async def sync_history_change(event: HistoryChange) -> None:
         rt.op_to_reply.clear()
         rt.user_inputs.clear()
         rt.hook_notices.clear()
+        rt.evicted_hook_refs.clear()
         rt.sticky_control_sources.clear()
         rt.active_tool_channels.clear()
         rt.active_catalogs.clear()
         rt.folded_untrusted = False
         rt.evicted_untrusted = False
-        rt.evicted_hook_notices = False
+        rt.evicted_overflow = False
+        rt.hook_overflow = False
         rt.legacy_hook_reminders = False
         rt.active_op_total = 0
         rt.observed_untrusted_calls = 0
@@ -396,6 +444,7 @@ async def sync_history_change(event: HistoryChange) -> None:
         nid = notice.notice_id
         if isinstance(nid, str) and nid:
             rt.hook_notices.pop(nid, None)
+            rt.evicted_hook_refs.pop(_id_digest(nid), None)
 
     if not event.invalidated_ids:
         return
@@ -427,15 +476,13 @@ async def sync_history_change(event: HistoryChange) -> None:
             rt.active_tool_channels.clear()
             rt.folded_untrusted = False
             rt.evicted_untrusted = False
-        elif not rt.evicted_untrusted:
+            rt.evicted_overflow = False
+        elif not rt.evicted_overflow:
+            all_records = (*rt.untrusted_ops.values(), *rt.evicted_refs.values())
             rt.active_tool_channels = sorted(
-                {
-                    str(info.get("channel"))
-                    for info in rt.untrusted_ops.values()
-                    if info.get("channel") and not info.get("folded")
-                }
+                {str(info["channel"]) for info in all_records if info.get("channel") and not info.get("folded")}
             )
-            rt.folded_untrusted = any(bool(info.get("folded")) for info in rt.untrusted_ops.values())
+            rt.folded_untrusted = any(bool(info.get("folded")) for info in all_records)
 
 
 def _sync_visible_context(rt: ProvenanceRuntime, view: ContextView) -> tuple[set[str], bool]:
@@ -450,27 +497,30 @@ def _sync_visible_context(rt: ProvenanceRuntime, view: ContextView) -> tuple[set
     rt.active_catalogs = sorted(catalogs)
 
     visible_hook_ids = {n.notice_id for n in view.hook_notices if isinstance(n.notice_id, str) and n.notice_id}
+    visible_hook_digests = {_id_digest(nid) for nid in visible_hook_ids}
     if view.incomplete_reason is None:
         rt.legacy_hook_reminders = False
+        # Only mark disappeared hooks as folded when host confirms compacted history (history_fold / tool_group);
+        # progress_note alone sets has_compacted_history=False and must never invent folded_history.
+        mark_folded = view.has_compacted_history is True
         for nid in list(rt.hook_notices):
-            rt.hook_notices[nid] = nid not in visible_hook_ids
+            rt.hook_notices[nid] = False if nid in visible_hook_ids else (rt.hook_notices[nid] or mark_folded)
+        for dig in list(rt.evicted_hook_refs):
+            rt.evicted_hook_refs[dig] = (
+                False if dig in visible_hook_digests else (rt.evicted_hook_refs[dig] or mark_folded)
+            )
     elif view.incomplete_reason == "legacy_reminders":
         rt.legacy_hook_reminders = True
 
     for nid in visible_hook_ids:
-        if _bounded_set(rt.hook_notices, nid, False):
-            rt.evicted_hook_notices = True
+        _record_hook_notice(rt, nid, folded=False)
 
     channels = set(catalogs)
-    if (
-        visible_hook_ids
-        or rt.evicted_hook_notices
-        or rt.legacy_hook_reminders
-        or any(not folded for folded in rt.hook_notices.values())
-    ):
+    all_hook_states = (*rt.hook_notices.values(), *rt.evicted_hook_refs.values())
+    if visible_hook_ids or rt.hook_overflow or rt.legacy_hook_reminders or any(not f for f in all_hook_states):
         channels.add("hook_notice")
 
-    hook_folded = any(rt.hook_notices.values())
+    hook_folded = any(all_hook_states)
     return channels, hook_folded
 
 
@@ -584,24 +634,46 @@ async def update_provenance_context(request: ModelRequest) -> ContextUpdate | No
         folded_history = rt.folded_untrusted or hook_folded
     else:
         rt.sticky_control_sources = sorted(live_control_sources)
-        rt.active_tool_channels = sorted(live_tool_sources)
-        # Check known ops before recording new ones so 1 folded + 1 newly added never masks folding.
+        active_tools = set(live_tool_sources)
+        # Treat disappeared tool results as compacted only when host view reports compaction/progress summaries
+        # (has_compacted_history for history_fold/tool_group, or progress_note for Phase 4 current-turn drop)
+        # or prefix is unknown; a complete view with no summaries never fabricates folded_history.
+        can_mark_folded = view.has_compacted_history is not False or bool(view.summaries)
         has_folded = False
         for op_key, info in rt.untrusted_ops.items():
             cid = info.get("call_id")
             is_visible = op_key in visible_op_keys or (isinstance(cid, str) and cid in visible_op_keys)
-            info["folded"] = not is_visible
-            if not is_visible:
+            if is_visible:
+                info["folded"] = False
+            elif can_mark_folded:
+                info["folded"] = True
                 has_folded = True
-        if rt.evicted_untrusted:
+            else:
+                info["folded"] = False
+                if isinstance(info.get("channel"), str):
+                    active_tools.add(str(info["channel"]))
+        visible_digests = {_id_digest(k) for k in visible_op_keys}
+        for ek, meta in rt.evicted_refs.items():
+            is_visible = ek in visible_op_keys or any(tok in visible_digests for tok in meta.get("tokens", ()))
+            if is_visible:
+                meta["folded"] = False
+            elif can_mark_folded:
+                meta["folded"] = True
+                has_folded = True
+            else:
+                meta["folded"] = False
+                if isinstance(meta.get("channel"), str):
+                    active_tools.add(str(meta["channel"]))
+        if rt.evicted_overflow:
             known_visible = len(visible_op_keys) - len(newly_observed)
-            rt.folded_untrusted = has_folded or (known_visible < rt.active_op_total)
+            rt.folded_untrusted = has_folded or (can_mark_folded and known_visible < rt.active_op_total)
         else:
             rt.folded_untrusted = has_folded
         for op_key, entry in newly_observed:
             _record_untrusted_op(rt, op_key, entry)
+        rt.active_tool_channels = sorted(active_tools)
         folded_history = rt.folded_untrusted or hook_folded
-        live_sources = live_tool_sources | live_control_sources | view_channels
+        live_sources = active_tools | live_control_sources | view_channels
 
     if not live_sources and not folded_history:
         if prev_state is not None and prev_state.text is not None:

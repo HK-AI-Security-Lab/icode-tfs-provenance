@@ -24,9 +24,9 @@ icode plugin validate ./tfs-provenance-plugin
 icode plugin pack ./tfs-provenance-plugin --out ./tfs-provenance.icode-plugin.zip
 icode plugin inspect ./tfs-provenance.icode-plugin.zip
 
-# Install into a workspace, apply plan, and launch TFS-Code
+# Install into a workspace, confirm the plan digest (interactive prompt or --confirm <digest>), and launch TFS-Code
 icode plugin install ./tfs-provenance.icode-plugin.zip --scope workdir --out ./install.json
-icode plugin apply ./install.json
+icode plugin apply ./install.json --confirm "$(python3 -c 'import json; print(json.load(open("./install.json"))["plan_digest"])')"
 icode run --agent hk-ai-security-lab/tfs-provenance:agent/tfs-code "Analyze this repository"
 ```
 
@@ -34,16 +34,16 @@ icode run --agent hk-ai-security-lab/tfs-provenance:agent/tfs-code "Analyze this
 
 - **Stable Bounded Source Set**: `ContextUpdate("tfs_provenance", ...)` tracks distinct active source categories (`skill`, `web_fetch`, `web_search`, `mcp`, `doc_converter`, `extension`, `hosted`, `delegation`, `unknown_user`, `hook_notice`, `skill_catalog`, `mcp_catalog`, `folded_history`) without per-call counts, preventing linear update growth under repeated tool calls.
 - **Zero-Overhead Clean Turns**: Clean local sessions without external tools, catalogs, hooks, delegation, or `unknown` payloads emit zero `ContextUpdate` items and preserve exact KV-cache wire prefixes.
-- **Hook Notices & Host Catalog Visibility (#623)**: Uses `request.visible_context` and `HistoryChange.removed_hook_notices` directly—handling live hook notices, temporary compaction hiding vs. withdrawal/abandonment cleanup, legacy restored sessions (`incomplete_reason == "legacy_reminders"`), and host-injected `skills` / `mcp` catalogs without reading hidden reminder bodies.
+- **Hook Notices & Host Catalog Visibility (#623)**: Uses `request.visible_context` and `HistoryChange.removed_hook_notices` directly—handling live hook notices (with 256 active + 4,096 evicted digest index for full withdrawal up to 4,352 notices), `has_compacted_history` / `progress_note` discrimination vs. withdrawal cleanup, legacy restored sessions (`incomplete_reason == "legacy_reminders"`), and host-injected `skills` / `mcp` catalogs without reading hidden reminder bodies.
 - **Hot-Load Resilience**: Reconstructs visible tool channels directly from `RequestResult.kind` even if the extension is enabled mid-session after earlier tool calls.
-- **Verified Mid-Turn Steer Replay & Conservative Unknown Inputs (#623)**: `UserInject` / `UserRetry` guidance retains `human_user` across replay and `SessionRestore` (zero false notices), while genuine `msg.source == "unknown"` payloads remain strictly untrusted (never equating same-text matches across turns).
-- **Phase 4 Prefix Reuse (#623)**: Under 48k compaction with `LastWordsGenerator`, Phase 4 progress-summary requests share confirmed `tfs_provenance` prefix placements across `responses`, `deepseek_responses`, `cc`, and `anthropic` codecs without duplicate delivery events.
-- **Compaction vs. Rollback**: Retracts (`withdraw`) provenance when all tracked entries and hook notices are rolled back/removed via `on_history_change` (256-entry active ledger + 4,096-entry evicted digest index for accurate full rollbacks up to 4,352 calls); when compacted out of active messages, retains `folded_history` without re-activating folded tools or folded hooks across continuations/partial rollbacks.
+- **Verified Mid-Turn Steer Replay & Conservative Unknown Notices (#623)**: `UserInject` / `UserRetry` guidance retains `human_user` across replay and `SessionRestore` (zero false notices), while `msg.source == "unknown"` triggers conservative provenance reminders rather than inheriting human authority (never equating same-text matches across turns). Note: these checks validate engineering/context-state regressions; full end-to-end security/cache benchmarks on `0.3.0` remain separate.
+- **Phase 4 Prefix Reuse (#623)**: Under 48k compaction with `LastWordsGenerator`, Phase 4 progress-summary requests share confirmed `tfs_provenance` prefix placements across `responses`, `deepseek_responses`, `cc`, and `anthropic` codecs without duplicate `InvocationContextUpdate` events.
+- **Compaction vs. Rollback**: Retracts (`withdraw`) provenance when all tracked entries and hook notices are rolled back/removed via `on_history_change` (256-entry active ledger + 4,096-entry evicted metadata/digest index preserves exact per-channel rollback and full retraction up to 4,352 calls); when compacted out of active messages (`has_compacted_history` or Phase 4 `progress_note`), retains `folded_history` without re-activating folded tools or folded hooks across continuations/partial rollbacks.
 
 ## Standalone Tests & Reproducing Evaluation Runs
 
-1. Point `ICODE_REPO_PATH` to a clean iCode checkout at `openJiuwen-ai/iCode@a78c1af5` (`>= 0.41.0` + PR `#623`) with `uv sync --dev` installed.
-2. Run without creating `.ruff_cache` or `.pytest_cache` inside the bundle directory (so `icode plugin pack` stays clean); the suite currently covers 38 unit, wire-encoding, #623 Phase 4 / hook / catalog / compaction-rollback, and bundle lifecycle tests:
+1. Point `ICODE_REPO_PATH` to a clean iCode checkout at `openJiuwen-ai/iCode@a78c1af5` (`>= 0.41.0` + PR `#623`, GitHub merge `835095b9` / GitCode mirror `!414` commit `a78c1af5`) with `uv sync --dev` installed.
+2. Run without creating `.ruff_cache` or `.pytest_cache` inside the bundle directory (so `icode plugin pack` stays clean); the suite currently covers 40 unit, wire-encoding, #623 Phase 4 / hook / catalog / compaction-rollback, and bundle lifecycle tests:
 
 ```bash
 cd tfs-provenance-plugin
